@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/storage"
 	storageCommon "zotregistry.dev/zot/v2/pkg/storage/common"
 	"zotregistry.dev/zot/v2/pkg/storage/errclass"
+	"zotregistry.dev/zot/v2/pkg/storage/imagestore"
 )
 
 type repoMutationLock struct {
@@ -197,9 +200,8 @@ func (rh *RouteHandler) checkRepoByteQuota(response http.ResponseWriter, request
 	repo, reference, mediaType string,
 	body []byte, extraTags []string,
 ) bool {
-	storePath := rh.c.StoreController.GetStorePath(repo)
-	limit := rh.c.Config.MaxRepoBytesForStore(storePath)
-	if limit <= 0 || rh.c.MetaDB == nil {
+	limit := rh.repoByteLimit(repo)
+	if limit <= 0 {
 		return false
 	}
 
@@ -256,15 +258,17 @@ func (rh *RouteHandler) checkRepoByteQuota(response http.ResponseWriter, request
 }
 
 // checkRepoBlobQuota rejects a new blob that would push Size over the repo limit.
-// Known digests in RepoBlobs are reuse (no charge). Returns (rejected, deleteUpload):
-// deleteUpload is true only on a hard quota exceed so MetaDB failures keep the upload session.
-// Holds the repo mutation lock for the projection, same as manifest put/delete.
+// Known digests in RepoBlobs are reuse (no charge). Lengths recorded on this
+// process's other upload sessions are included. sessionID is the upload being
+// finished and is left out of that sum; it is empty for a monolithic POST.
+// Returns (rejected, deleteUpload). deleteUpload is true only on a hard quota
+// exceed so MetaDB failures keep the upload session. Holds the repo mutation
+// lock for the projection and the in-memory sum, not for a storage list.
 func (rh *RouteHandler) checkRepoBlobQuota(response http.ResponseWriter, request *http.Request,
-	repo string, digest godigest.Digest, size int64,
+	repo, sessionID string, digest godigest.Digest, size int64,
 ) (bool, bool) {
-	storePath := rh.c.StoreController.GetStorePath(repo)
-	limit := rh.c.Config.MaxRepoBytesForStore(storePath)
-	if limit <= 0 || rh.c.MetaDB == nil {
+	limit := rh.repoByteLimit(repo)
+	if limit <= 0 {
 		return false, false
 	}
 
@@ -278,6 +282,22 @@ func (rh *RouteHandler) checkRepoBlobQuota(response http.ResponseWriter, request
 		return true, errors.Is(err, zerr.ErrRepoByteQuotaExceeded)
 	}
 
+	sessionBytes, err := rh.getImageStore(repo).UploadSessionBytes(repo, sessionID)
+	if err != nil {
+		rh.c.Log.Error().Err(err).Str("repo", repo).
+			Msg("failed to read in-memory upload sessions for quota, rejecting upload")
+		writeQuotaUnavailable(response)
+
+		return true, false
+	}
+
+	current, projected, err = addUploadBytes(current, projected, sessionBytes)
+	if err != nil {
+		_ = rh.writeRepoByteQuotaMetaError(response, repo, limit, err, "failed to project blob size for quota")
+
+		return true, false
+	}
+
 	if err := common.EnforceByteQuota(current, projected, limit); err != nil {
 		_ = rh.writeRepoByteQuotaMetaError(response, repo, limit, err, "repository byte quota limit reached")
 
@@ -285,6 +305,95 @@ func (rh *RouteHandler) checkRepoBlobQuota(response http.ResponseWriter, request
 	}
 
 	return false, false
+}
+
+// addUploadBytes adds in-memory upload session bytes to both sides of a
+// projection, so a reused digest stays allowed while new bytes are charged
+// on top of the other sessions.
+func addUploadBytes(current, projected, uploadBytes int64) (int64, int64, error) {
+	if uploadBytes <= 0 {
+		return current, projected, nil
+	}
+
+	if current > math.MaxInt64-uploadBytes || projected > math.MaxInt64-uploadBytes {
+		return 0, 0, fmt.Errorf("%w: aggregate size overflow", zerr.ErrInvalidRepoSize)
+	}
+
+	return current + uploadBytes, projected + uploadBytes, nil
+}
+
+// repoByteLimit is maxRepoBytes for repo. Zero means the byte quota is off,
+// including when the config or MetaDB is missing.
+func (rh *RouteHandler) repoByteLimit(repo string) int64 {
+	if rh.c == nil || rh.c.Config == nil || rh.c.MetaDB == nil {
+		return 0
+	}
+
+	return rh.c.Config.MaxRepoBytesForStore(rh.c.StoreController.GetStorePath(repo))
+}
+
+func (rh *RouteHandler) byteQuotaEnabled(repo string) bool {
+	return rh.repoByteLimit(repo) > 0
+}
+
+// repoCommittedSize returns the tag-rooted repository size. The mutation lock
+// is not held after it returns.
+func (rh *RouteHandler) repoCommittedSize(ctx context.Context, repo string) (int64, error) {
+	releaseRepoMutationLock := rh.acquireRepoMutationLock(repo)
+	defer releaseRepoMutationLock()
+
+	// A zero-size candidate leaves the projection equal to the stored size.
+	current, _, err := rh.c.MetaDB.GetRepoSizeWithBlobCandidate(
+		ctx, repo, godigest.FromString("in-progress-upload"), 0)
+
+	return current, err
+}
+
+// attachChunkQuota puts the session-total check on ctx for a chunk whose
+// Content-Length is known. It writes the response and reports handled when
+// the length is missing or the size cannot be read. Quota disabled returns
+// ctx unchanged.
+func (rh *RouteHandler) attachChunkQuota(ctx context.Context, response http.ResponseWriter, request *http.Request,
+	repo string,
+) (context.Context, bool) {
+	limit := rh.repoByteLimit(repo)
+	if limit <= 0 {
+		return ctx, false
+	}
+
+	raw := request.Header.Get("Content-Length")
+	extra, err := strconv.ParseInt(raw, 10, 64)
+	if raw == "" || err != nil || extra < 0 {
+		writeUploadLengthRequired(response)
+
+		return ctx, true
+	}
+
+	committed, err := rh.repoCommittedSize(ctx, repo)
+	if err != nil {
+		_ = rh.writeRepoByteQuotaMetaError(response, repo, limit, err, "failed to read repository size for quota")
+
+		return ctx, true
+	}
+
+	return imagestore.WithChunkQuota(ctx, committed, limit, extra), false
+}
+
+func writeUploadLengthRequired(response http.ResponseWriter) {
+	detail := map[string]string{"Content-Length": "required when maxRepoBytes is set"}
+	zcommon.WriteJSON(response, http.StatusBadRequest,
+		apiErr.NewErrorList(apiErr.NewError(apiErr.BLOB_UPLOAD_INVALID).AddDetail(detail)))
+}
+
+// writeChunkQuotaError writes a 413 for a chunk the store refused. The upload
+// session stays in place.
+func (rh *RouteHandler) writeChunkQuotaError(response http.ResponseWriter, repo string, err error) bool {
+	if err == nil || (!errors.Is(err, zerr.ErrRepoByteQuotaExceeded) && !errors.Is(err, zerr.ErrInvalidRepoSize)) {
+		return false
+	}
+
+	// ErrRepoByteQuotaExceeded carries its own limit. ErrInvalidRepoSize does not use one.
+	return rh.writeRepoByteQuotaMetaError(response, repo, 0, err, "repository byte quota limit reached")
 }
 
 // writeRepoByteQuotaMetaError maps MetaDB/enforce quota errors to HTTP. Returns true (rejected).

@@ -2293,7 +2293,7 @@ func (rh *RouteHandler) createFullBlobUpload(ctx context.Context, response http.
 		return
 	}
 
-	if rejected, _ := rh.checkRepoBlobQuota(response, request, name, digest, contentLength); rejected {
+	if rejected, _ := rh.checkRepoBlobQuota(response, request, name, "", digest, contentLength); rejected {
 		return
 	}
 
@@ -2473,6 +2473,12 @@ func (rh *RouteHandler) PatchBlobUpload(response http.ResponseWriter, request *h
 
 	ctx := events.WithEventContext(request.Context(), eventContextFromRequest(request))
 
+	var handled bool
+	ctx, handled = rh.attachChunkQuota(ctx, response, request, name)
+	if handled {
+		return
+	}
+
 	if request.Header.Get("Content-Length") == "" || request.Header.Get("Content-Range") == "" {
 		// streamed blob upload
 		clen, err = imgStore.PutBlobChunkStreamed(ctx, name, sessionID, request.Body)
@@ -2498,6 +2504,10 @@ func (rh *RouteHandler) PatchBlobUpload(response http.ResponseWriter, request *h
 	}
 
 	if err != nil { //nolint: dupl
+		if rh.writeChunkQuotaError(response, name, err) {
+			return
+		}
+
 		details := zerr.GetDetails(err)
 		if rh.writeBlobUploadStorageError(response, err, imgStore, name, sessionID,
 			"failed to patch blob upload due to storage failure") {
@@ -2607,9 +2617,10 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 
 	var from, to int64
 
-	// Blob quota size comes only from this request's headers (no GetBlobUpload).
+	// Blob quota size comes from this request's headers when they state a length.
 	// Monolithic: Content-Length. Chunked: inclusive Content-Range end + 1.
-	// Finish with neither header (empty complete-after-PATCH): skip blob quota; manifest gate remains.
+	// A finishing PUT with neither header has no size to add. When the byte
+	// quota is on, that body is rejected. Content-Length 0 adds no bytes.
 	var (
 		blobQuotaSize     int64
 		haveBlobQuotaSize bool
@@ -2641,9 +2652,8 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 				blobQuotaSize = contentLen
 				haveBlobQuotaSize = true
 			} else {
-				// Content-Length 0 is used both for empty blobs and for
-				// complete-after-PATCH (no body). Total size is not in this
-				// request; skip blob quota and rely on the manifest gate.
+				// Content-Length 0 adds no bytes. Chunks already accepted were
+				// charged when they were written.
 				shouldPutBlobChunk = false
 			}
 		} else if from, to, err = getContentRange(request); err != nil || (to-from)+1 != contentLen { // finish chunked upload
@@ -2662,7 +2672,7 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 	// Gate before PutBlobChunk so MetaDB/503 leaves the session at the same
 	// offset and the client can retry the same Content-Range.
 	if haveBlobQuotaSize {
-		rejected, deleteUpload := rh.checkRepoBlobQuota(response, request, name, digest, blobQuotaSize)
+		rejected, deleteUpload := rh.checkRepoBlobQuota(response, request, name, sessionID, digest, blobQuotaSize)
 		if rejected {
 			if deleteUpload {
 				if delErr := imgStore.DeleteBlobUpload(name, sessionID); delErr != nil {
@@ -2679,11 +2689,22 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 		_, err = imgStore.PutBlobChunk(ctx, name, sessionID, from, to, request.Body)
 	} else if !contentLenHeaderPresent && !contentRangePresent {
 		// A chunked final PUT may contain a body without either length header.
-		// Consume it as a streamed final chunk before finalizing the upload.
+		// With a byte quota there is no size to add to the session total, so
+		// the body is rejected. Otherwise consume it before finishing.
+		if rh.byteQuotaEnabled(name) {
+			writeUploadLengthRequired(response)
+
+			return
+		}
+
 		_, err = imgStore.PutBlobChunkStreamed(ctx, name, sessionID, request.Body)
 	}
 
 	if err != nil { //nolint:dupl
+		if rh.writeChunkQuotaError(response, name, err) {
+			return
+		}
+
 		details := zerr.GetDetails(err)
 		if rh.writeBlobUploadStorageError(response, err, imgStore, name, sessionID,
 			"failed to update blob upload due to storage failure") {

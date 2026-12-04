@@ -1,8 +1,10 @@
 package imagestore
 
 import (
+	"fmt"
 	"hash"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +47,10 @@ type uploadSession struct {
 	// held; a nil digester means the hash is unknown.
 	digester hash.Hash
 	hashed   int64
+	// length is the upload size last observed or written. The quota sum reads
+	// it under the registry lock. hashed is not this value: dropHash clears
+	// hashed while the bytes remain.
+	length int64
 }
 
 // digestAlgorithmMismatch is true when the client sent POST digest-algorithm
@@ -273,6 +279,47 @@ func (registry *uploadSessionRegistry) create(key string, algorithm godigest.Alg
 	defer registry.lock.Unlock()
 
 	registry.sessions[key] = newUploadSession(algorithm, enforce)
+}
+
+// setLength records the size of the upload at key. A missing session is left
+// alone; the caller has already removed it.
+func (registry *uploadSessionRegistry) setLength(key string, size int64) {
+	registry.lock.Lock()
+	defer registry.lock.Unlock()
+
+	session := registry.sessions[key]
+	if session == nil {
+		return
+	}
+
+	if size < 0 {
+		size = 0
+	}
+
+	session.length = size
+}
+
+// sum totals recorded lengths for keys under prefix, excluding one key.
+// A non-positive length adds nothing.
+func (registry *uploadSessionRegistry) sum(prefix, exclude string) (int64, error) {
+	registry.lock.Lock()
+	defer registry.lock.Unlock()
+
+	var total int64
+
+	for key, session := range registry.sessions {
+		if key == exclude || !strings.HasPrefix(key, prefix) || session.length <= 0 {
+			continue
+		}
+
+		if total > math.MaxInt64-session.length {
+			return 0, fmt.Errorf("%w: aggregate size overflow", zerr.ErrInvalidRepoSize)
+		}
+
+		total += session.length
+	}
+
+	return total, nil
 }
 
 func (registry *uploadSessionRegistry) delete(key string, session *uploadSession) {

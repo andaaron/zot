@@ -191,3 +191,19 @@ func TestBlockIfIdleRefusesWritersOnlyAfterTheCheck(t *testing.T) {
 	registry.finishInProgress("/root/repo-extra/.uploads/next")
 	registry.finishInProgress("/root/other/.uploads/next")
 }
+
+func TestDropHashKeepsQuotaLength(t *testing.T) {
+	session := newUploadSession("", false)
+	session.hashed = 40
+	session.length = 40
+
+	session.dropHash()
+
+	if session.hashed != 0 {
+		t.Fatalf("hashed = %d, want 0", session.hashed)
+	}
+
+	if session.length != 40 {
+		t.Fatalf("length = %d, want 40", session.length)
+	}
+}

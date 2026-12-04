@@ -79,6 +79,10 @@ type ImageStore interface { //nolint:interfacebloat
 	// (POST digest-algorithm) must match the PUT digest algorithm.
 	NewBlobUpload(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error)
 	GetBlobUpload(repo, uuid string) (int64, error)
+	// UploadSessionBytes sums lengths recorded on upload sessions this process
+	// holds for repo, excluding excludeUUID when it is not empty. It does not
+	// read storage.
+	UploadSessionBytes(repo, excludeUUID string) (int64, error)
 	PutBlobChunkStreamed(ctx context.Context, repo, uuid string, body io.Reader) (int64, error)
 	PutBlobChunk(ctx context.Context, repo, uuid string, from, to int64, body io.Reader) (int64, error)
 	BlobUploadInfo(repo, uuid string) (int64, error)

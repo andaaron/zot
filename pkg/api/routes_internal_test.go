@@ -395,7 +395,7 @@ func TestCheckRepoBlobQuotaRejectsGrowthAndAllowsReuse(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, "/v2/repo/blobs/uploads/?digest="+digest.String(), nil)
 		response := httptest.NewRecorder()
 
-		rejected, deleteUpload := handler.checkRepoBlobQuota(response, request, "repo", digest, 20)
+		rejected, deleteUpload := handler.checkRepoBlobQuota(response, request, "repo", "", digest, 20)
 		require.True(t, rejected)
 		require.True(t, deleteUpload)
 		require.Equal(t, http.StatusRequestEntityTooLarge, response.Code)
@@ -418,7 +418,7 @@ func TestCheckRepoBlobQuotaRejectsGrowthAndAllowsReuse(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, "/v2/repo/blobs/uploads/", nil)
 		response := httptest.NewRecorder()
 
-		rejected, deleteUpload := handler.checkRepoBlobQuota(response, request, "repo", digest, 1000)
+		rejected, deleteUpload := handler.checkRepoBlobQuota(response, request, "repo", "", digest, 1000)
 		require.False(t, rejected)
 		require.False(t, deleteUpload)
 		require.Equal(t, http.StatusOK, response.Code)
@@ -441,10 +441,76 @@ func TestCheckRepoBlobQuotaRejectsGrowthAndAllowsReuse(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, "/v2/repo/blobs/uploads/", nil)
 		response := httptest.NewRecorder()
 
-		rejected, deleteUpload := handler.checkRepoBlobQuota(response, request, "repo", digest, 20)
+		rejected, deleteUpload := handler.checkRepoBlobQuota(response, request, "repo", "", digest, 20)
 		require.True(t, rejected)
 		require.False(t, deleteUpload)
 		require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	})
+}
+
+func TestCheckRepoBlobQuotaChargesInMemorySessions(t *testing.T) {
+	conf := config.New()
+	conf.Storage.MaxRepoBytes = 100
+	digest := godigest.FromString("session-bytes")
+
+	sessionBytes := func(_, exclude string) (int64, error) {
+		if exclude == "self" {
+			return 0, nil
+		}
+
+		return 60, nil
+	}
+
+	t.Run("charges bytes held by other upload sessions", func(t *testing.T) {
+		controller := &Controller{
+			Config: conf,
+			Log:    log.NewTestLogger(),
+			MetaDB: mocks.MetaDBMock{
+				GetRepoSizeWithBlobCandidateFn: func(context.Context, string, godigest.Digest, int64) (
+					int64, int64, error,
+				) {
+					return 10, 41, nil
+				},
+			},
+			StoreController: storage.StoreController{DefaultStore: mocks.MockedImageStore{
+				UploadSessionBytesFn: sessionBytes,
+			}},
+		}
+		handler := &RouteHandler{c: controller}
+		request := httptest.NewRequest(http.MethodPost, "/v2/repo/blobs/uploads/", nil)
+		response := httptest.NewRecorder()
+
+		rejected, deleteUpload := handler.checkRepoBlobQuota(response, request, "repo", "", digest, 30)
+		require.True(t, rejected)
+		require.True(t, deleteUpload)
+		require.Equal(t, http.StatusRequestEntityTooLarge, response.Code)
+		require.Contains(t, response.Body.String(), `"current":"70"`)
+		require.Contains(t, response.Body.String(), `"projected":"101"`)
+	})
+
+	t.Run("does not charge the session being finished twice", func(t *testing.T) {
+		controller := &Controller{
+			Config: conf,
+			Log:    log.NewTestLogger(),
+			MetaDB: mocks.MetaDBMock{
+				GetRepoSizeWithBlobCandidateFn: func(context.Context, string, godigest.Digest, int64) (
+					int64, int64, error,
+				) {
+					return 10, 70, nil
+				},
+			},
+			StoreController: storage.StoreController{DefaultStore: mocks.MockedImageStore{
+				UploadSessionBytesFn: sessionBytes,
+			}},
+		}
+		handler := &RouteHandler{c: controller}
+		request := httptest.NewRequest(http.MethodPut, "/v2/repo/blobs/uploads/self", nil)
+		response := httptest.NewRecorder()
+
+		rejected, deleteUpload := handler.checkRepoBlobQuota(response, request, "repo", "self", digest, 60)
+		require.False(t, rejected)
+		require.False(t, deleteUpload)
+		require.Equal(t, http.StatusOK, response.Code)
 	})
 }
 
@@ -476,7 +542,7 @@ func TestCheckRepoBlobQuotaHoldsRepoMutationLock(t *testing.T) {
 	response := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
-		_, _ = handler.checkRepoBlobQuota(response, request, "repo", digest, 10)
+		_, _ = handler.checkRepoBlobQuota(response, request, "repo", "", digest, 10)
 		close(done)
 	}()
 

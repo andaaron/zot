@@ -1606,8 +1606,17 @@ func (is *ImageStore) PutBlobChunkStreamed(ctx context.Context, repo, uuid strin
 		}
 
 		fsize := file.Size()
+		is.uploads.setLength(src, fsize)
+
+		if err = is.rejectChunkOverQuota(ctx, repo); err != nil {
+			_ = file.Close()
+
+			return err
+		}
+
 		n, copyErr := io.Copy(session.hashingWriter(file, fsize), body)
 		total = n + fsize
+		is.uploads.setLength(src, total)
 
 		err = closeAfterWrite(file, copyErr)
 		if err != nil {
@@ -1649,17 +1658,25 @@ func (is *ImageStore) PutBlobChunk(ctx context.Context, repo, uuid string, from,
 		}
 
 		fsize := file.Size()
+		is.uploads.setLength(src, fsize)
 
 		if from != fsize {
 			_ = file.Close()
-			is.log.Error().Int64("expected", from).Int64("actual", file.Size()).
+			is.log.Error().Int64("expected", from).Int64("actual", fsize).
 				Msg("invalid range start for blob upload")
 
 			return zerr.ErrBadUploadRange
 		}
 
+		if err = is.rejectChunkOverQuota(ctx, repo); err != nil {
+			_ = file.Close()
+
+			return err
+		}
+
 		n, copyErr := io.Copy(session.hashingWriter(file, fsize), body)
 		total = n + fsize
+		is.uploads.setLength(src, total)
 
 		err = closeAfterWrite(file, copyErr)
 		if err != nil {
