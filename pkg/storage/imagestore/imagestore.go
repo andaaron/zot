@@ -1715,6 +1715,14 @@ func (is *ImageStore) BlobUploadInfo(repo, uuid string) (int64, error) {
 
 // FinishBlobUpload finalizes the blob upload and moves blob the repository.
 func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDigest godigest.Digest) error {
+	return is.FinishBlobUploadAccepted(repo, uuid, body, dstDigest, nil)
+}
+
+// FinishBlobUploadAccepted finalizes the upload. accept, when set, sees the size
+// of the writer that will commit it. The upload is opened once.
+func (is *ImageStore) FinishBlobUploadAccepted(repo, uuid string, body io.Reader, dstDigest godigest.Digest,
+	accept func(size int64) error,
+) error {
 	if err := dstDigest.Validate(); err != nil {
 		return err
 	}
@@ -1740,8 +1748,15 @@ func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDig
 		return zerr.ErrBadBlobDigest
 	}
 
-	err := session.finalize(func() error {
-		return is.finishBlobUpload(repo, src, dstDigest, session)
+	// A quota check must not wait for a chunk still being written. A finish with
+	// no check keeps the waiting finalize.
+	finalize := session.finalize
+	if accept != nil {
+		finalize = session.finalizeIfIdle
+	}
+
+	err := finalize(func() error {
+		return is.finishBlobUpload(repo, src, dstDigest, session, accept)
 	})
 	if err == nil || errors.Is(err, zerr.ErrUploadNotFound) {
 		is.cleanupUploadSessionIfMissing(src, session)
@@ -1750,7 +1765,9 @@ func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDig
 	return err
 }
 
-func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest, session *uploadSession) error {
+func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest, session *uploadSession,
+	accept func(size int64) error,
+) error {
 	// complete multiUploadPart
 	fileWriter, err := is.storeDriver.Writer(src, true)
 	if err != nil {
@@ -1764,6 +1781,17 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 	}
 
 	uploadSize := fileWriter.Size()
+	is.uploads.setLength(src, uploadSize)
+
+	if accept != nil {
+		if err := accept(uploadSize); err != nil {
+			if closeErr := fileWriter.Close(); closeErr != nil {
+				is.log.Error().Err(closeErr).Msg("failed to close file")
+			}
+
+			return err
+		}
+	}
 
 	if err := fileWriter.Commit(context.Background()); err != nil {
 		is.log.Error().Err(err).Msg("failed to commit file")

@@ -60,6 +60,38 @@ func TestRepoByteQuotaChargesChunkedUploads(t *testing.T) {
 			So(resp.StatusCode(), ShouldEqual, http.StatusCreated)
 		})
 
+		Convey("Finishing with an empty body charges the stored session once", func() {
+			resp, err := resty.R().
+				SetQueryParam("digest", godigest.FromBytes(parked).String()).
+				SetHeader("Content-Type", "application/octet-stream").
+				SetHeader("Content-Length", "0").
+				Put(loc)
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusCreated)
+		})
+
+		Convey("A finish without a length is checked at the stored size", func() {
+			extra := bytes.Repeat([]byte("s"), 50)
+			whole := append(bytes.Clone(parked), extra...)
+			request, err := http.NewRequestWithContext(context.Background(), http.MethodPut,
+				loc+"?digest="+godigest.FromBytes(whole).String(), bytes.NewReader(extra))
+			So(err, ShouldBeNil)
+			request.ContentLength = -1
+			request.Header.Del("Content-Length")
+
+			streamResp, err := http.DefaultClient.Do(request)
+			So(err, ShouldBeNil)
+			defer streamResp.Body.Close()
+			body, err := io.ReadAll(streamResp.Body)
+			So(err, ShouldBeNil)
+			So(streamResp.StatusCode, ShouldEqual, http.StatusRequestEntityTooLarge)
+			So(string(body), ShouldContainSubstring, `"projected":"110"`)
+
+			got, err := resty.R().Get(loc)
+			So(err, ShouldBeNil)
+			So(got.StatusCode(), ShouldEqual, http.StatusNotFound)
+		})
+
 		Convey("Finishing the session does not charge its bytes twice", func() {
 			last := bytes.Repeat([]byte("l"), 30)
 			whole := append(bytes.Clone(parked), last...)

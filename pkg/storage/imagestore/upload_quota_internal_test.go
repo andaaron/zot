@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/distribution/distribution/v3/registry/storage/driver"
+	godigest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	zerr "zotregistry.dev/zot/v2/errors"
@@ -26,7 +27,8 @@ import (
 var errQuotaDriverUnused = errors.New("quota test driver method is unused") //nolint:err113 // test double
 
 type quotaFileDriver struct {
-	lists atomic.Int32
+	lists   atomic.Int32
+	commits atomic.Int32
 }
 
 type quotaFileInfo struct {
@@ -42,7 +44,8 @@ func (info quotaFileInfo) ModTime() time.Time { return info.modTime }
 func (info quotaFileInfo) IsDir() bool        { return info.dir }
 
 type quotaFileWriter struct {
-	file *os.File
+	file    *os.File
+	commits *atomic.Int32
 }
 
 func (writer *quotaFileWriter) Write(p []byte) (int, error) { return writer.file.Write(p) }
@@ -50,7 +53,13 @@ func (writer *quotaFileWriter) Close() error                { return writer.file
 func (writer *quotaFileWriter) Cancel(context.Context) error {
 	return nil
 }
-func (writer *quotaFileWriter) Commit(context.Context) error { return nil }
+func (writer *quotaFileWriter) Commit(context.Context) error {
+	if writer.commits != nil {
+		writer.commits.Add(1)
+	}
+
+	return nil
+}
 func (writer *quotaFileWriter) Size() int64 {
 	info, err := writer.file.Stat()
 	if err != nil {
@@ -105,7 +114,7 @@ func (drv *quotaFileDriver) Writer(fullpath string, appendBytes bool) (driver.Fi
 		return nil, err
 	}
 
-	return &quotaFileWriter{file: file}, nil
+	return &quotaFileWriter{file: file, commits: &drv.commits}, nil
 }
 
 func (drv *quotaFileDriver) WriteFile(fullpath string, content []byte) (int, error) {
@@ -230,4 +239,28 @@ func TestChunkQuotaSumsSessionsAfterDropHash(t *testing.T) {
 	_, err = store.PutBlobChunk(WithChunkQuota(context.Background(), 0, 100, 90), "other", other, 0, 89,
 		bytes.NewReader(bytes.Repeat([]byte("c"), 90)))
 	require.NoError(t, err)
+}
+
+func TestFinishAcceptSeesWriterSizeAndSkipsCommit(t *testing.T) {
+	store, drv := newQuotaStore(t)
+	repo := "repo"
+	body := bytes.Repeat([]byte("a"), 10)
+	ctx := context.Background()
+
+	uuid, err := store.NewBlobUpload(ctx, repo, "")
+	require.NoError(t, err)
+	_, err = store.PutBlobChunk(ctx, repo, uuid, 0, 9, bytes.NewReader(body))
+	require.NoError(t, err)
+
+	err = store.FinishBlobUploadAccepted(repo, uuid, nil, godigest.FromBytes(body), func(size int64) error {
+		require.Equal(t, int64(10), size)
+
+		return zerr.ErrRepoByteQuotaExceeded
+	})
+	require.ErrorIs(t, err, zerr.ErrRepoByteQuotaExceeded)
+	require.Equal(t, int32(0), drv.commits.Load())
+
+	size, err := store.GetBlobUpload(repo, uuid)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), size)
 }

@@ -87,6 +87,12 @@ type ImageStore interface { //nolint:interfacebloat
 	PutBlobChunk(ctx context.Context, repo, uuid string, from, to int64, body io.Reader) (int64, error)
 	BlobUploadInfo(repo, uuid string) (int64, error)
 	FinishBlobUpload(repo, uuid string, body io.Reader, digest godigest.Digest) error
+	// FinishBlobUploadAccepted is FinishBlobUpload that calls accept with the
+	// upload size after the committing writer is open and before Commit. A nil
+	// accept is FinishBlobUpload. An error from accept closes the writer without
+	// committing. The session must be idle; a writer still in progress returns
+	// ErrUploadSizeChanged and leaves the upload resumable.
+	FinishBlobUploadAccepted(repo, uuid string, body io.Reader, digest godigest.Digest, accept func(size int64) error) error
 	FullBlobUpload(ctx context.Context, repo string, body io.Reader, digest godigest.Digest) (string, int64, error)
 	DedupeBlob(src string, dstDigest godigest.Digest, dstRepo, dst string) error
 	DeleteBlobUpload(repo, uuid string) error

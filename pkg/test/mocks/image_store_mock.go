@@ -38,8 +38,10 @@ type MockedImageStore struct {
 	PutBlobChunkStreamedFn func(ctx context.Context, repo string, uuid string, body io.Reader) (int64, error)
 	PutBlobChunkFn         func(ctx context.Context, repo string, uuid string, from int64, to int64,
 		body io.Reader) (int64, error)
-	FinishBlobUploadFn func(repo string, uuid string, body io.Reader, digest godigest.Digest) error
-	FullBlobUploadFn   func(ctx context.Context, repo string, body io.Reader,
+	FinishBlobUploadFn         func(repo string, uuid string, body io.Reader, digest godigest.Digest) error
+	FinishBlobUploadAcceptedFn func(repo string, uuid string, body io.Reader, digest godigest.Digest,
+		accept func(size int64) error) error
+	FullBlobUploadFn func(ctx context.Context, repo string, body io.Reader,
 		digest godigest.Digest) (string, int64, error)
 	DedupeBlobFn             func(src string, dstDigest godigest.Digest, dstRepo, dst string) error
 	DeleteBlobUploadFn       func(repo string, uuid string) error
@@ -332,6 +334,22 @@ func (is MockedImageStore) FinishBlobUpload(repo string, uuid string, body io.Re
 	}
 
 	return nil
+}
+
+func (is MockedImageStore) FinishBlobUploadAccepted(repo string, uuid string, body io.Reader, digest godigest.Digest,
+	accept func(size int64) error,
+) error {
+	if is.FinishBlobUploadAcceptedFn != nil {
+		return is.FinishBlobUploadAcceptedFn(repo, uuid, body, digest, accept)
+	}
+
+	if accept != nil {
+		if err := accept(0); err != nil {
+			return err
+		}
+	}
+
+	return is.FinishBlobUpload(repo, uuid, body, digest)
 }
 
 func (is MockedImageStore) FullBlobUpload(ctx context.Context, repo string, body io.Reader,

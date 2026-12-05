@@ -307,6 +307,9 @@ func (rh *RouteHandler) checkRepoBlobQuota(response http.ResponseWriter, request
 	return false, false
 }
 
+// errBlobCommitRejected means the finish callback already wrote the HTTP response.
+var errBlobCommitRejected = errors.New("blob commit rejected")
+
 // addUploadBytes adds in-memory upload session bytes to both sides of a
 // projection, so a reused digest stays allowed while new bytes are charged
 // on top of the other sessions.

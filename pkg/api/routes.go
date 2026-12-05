@@ -2617,10 +2617,11 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 
 	var from, to int64
 
-	// Blob quota size comes from this request's headers when they state a length.
-	// Monolithic: Content-Length. Chunked: inclusive Content-Range end + 1.
-	// A finishing PUT with neither header has no size to add. When the byte
-	// quota is on, that body is rejected. Content-Length 0 adds no bytes.
+	// A last chunk states its size in the headers, and that check runs before the
+	// chunk is written. Monolithic: Content-Length. Chunked: inclusive Content-Range
+	// end + 1. Content-Length 0 adds no bytes. The commit itself is checked again
+	// at the size of the writer that commits, so a body with no length header is
+	// still accepted.
 	var (
 		blobQuotaSize     int64
 		haveBlobQuotaSize bool
@@ -2689,14 +2690,7 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 		_, err = imgStore.PutBlobChunk(ctx, name, sessionID, from, to, request.Body)
 	} else if !contentLenHeaderPresent && !contentRangePresent {
 		// A chunked final PUT may contain a body without either length header.
-		// With a byte quota there is no size to add to the session total, so
-		// the body is rejected. Otherwise consume it before finishing.
-		if rh.byteQuotaEnabled(name) {
-			writeUploadLengthRequired(response)
-
-			return
-		}
-
+		// Consume it before finishing. The commit check reads the writer size.
 		_, err = imgStore.PutBlobChunkStreamed(ctx, name, sessionID, request.Body)
 	}
 
@@ -2738,8 +2732,40 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 		return
 	}
 
-	// blob chunks already transferred, just finish
-	if err := imgStore.FinishBlobUpload(name, sessionID, request.Body, digest); err != nil {
+	// The bytes are in the session. With a byte quota, commit only when the size
+	// of this one writer still fits. The check excludes this session from the
+	// in-memory sum and passes that size instead.
+	var finishErr error
+	if rh.byteQuotaEnabled(name) {
+		var dropSession bool
+
+		finishErr = imgStore.FinishBlobUploadAccepted(name, sessionID, request.Body, digest,
+			func(size int64) error {
+				rejected, deleteUpload := rh.checkRepoBlobQuota(response, request, name, sessionID, digest, size)
+				if !rejected {
+					return nil
+				}
+
+				dropSession = deleteUpload
+
+				return errBlobCommitRejected
+			})
+		if dropSession {
+			if delErr := imgStore.DeleteBlobUpload(name, sessionID); delErr != nil {
+				rh.c.Log.Error().Err(delErr).Str("blobUpload", sessionID).Str("repository", name).
+					Msg("failed to remove blobUpload after quota reject")
+			}
+		}
+
+		if errors.Is(finishErr, errBlobCommitRejected) {
+			return
+		}
+	} else {
+		finishErr = imgStore.FinishBlobUpload(name, sessionID, request.Body, digest)
+	}
+
+	if finishErr != nil {
+		err = finishErr
 		details := zerr.GetDetails(err)
 		if rh.writeBlobUploadStorageError(response, err, imgStore, name, sessionID,
 			"failed to finish blob upload due to storage failure") {
@@ -2754,7 +2780,8 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 			details["digest"] = digest.String()
 			e := apiErr.NewError(apiErr.DIGEST_INVALID).AddDetail(details)
 			zcommon.WriteJSON(response, http.StatusBadRequest, apiErr.NewErrorList(e))
-		} else if errors.Is(err, zerr.ErrBadUploadRange) {
+		} else if errors.Is(err, zerr.ErrBadUploadRange) || errors.Is(err, zerr.ErrUploadSizeChanged) {
+			// A chunk is still being written, so the finish did not wait and did not commit.
 			details["session_id"] = sessionID
 			e := apiErr.NewError(apiErr.BLOB_UPLOAD_INVALID).AddDetail(details)
 			zcommon.WriteJSON(response, http.StatusRequestedRangeNotSatisfiable, apiErr.NewErrorList(e))

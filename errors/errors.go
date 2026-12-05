@@ -54,6 +54,7 @@ var (
 	ErrManifestNotFound                 = errors.New("manifest not found")
 	ErrBadManifest                      = errors.New("invalid manifest content")
 	ErrUploadNotFound                   = errors.New("upload destination not found")
+	ErrUploadSizeChanged                = errors.New("upload session size changed after it was checked")
 	ErrBadUploadRange                   = errors.New("bad upload content-length")
 	ErrBlobNotFound                     = errors.New("blob not found")
 	ErrBadBlob                          = errors.New("bad blob")
